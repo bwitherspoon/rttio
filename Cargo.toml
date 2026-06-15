@@ -1,0 +1,10 @@
+[package]
+name = "rttio"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+probe-rs  = "0.31"
+clap      = { version = "4", features = ["derive"] }
+anyhow    = "1"
+crossterm = "0.28"
