@@ -101,11 +101,14 @@ fn poll_loop(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: usize)
         // Drain RTT up channel to stdout
         {
             let mut core = session.core(0)?;
-            let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
-            if n > 0 {
+            loop {
+                let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
                 out.write_all(&buf[..n])?;
-                out.flush()?;
             }
+            out.flush()?;
         }
 
         if event::poll(Duration::from_millis(1))? {
