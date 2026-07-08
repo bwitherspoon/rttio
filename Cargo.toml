@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-probe-rs  = "0.31"
+# Pinned past PR #3997 (MCXN947 target fixes); revisit at next release (0.32.0)
+probe-rs = { git = "https://github.com/probe-rs/probe-rs", rev = "1d83d60" }
 clap      = { version = "4", features = ["derive"] }
 anyhow    = "1"
 crossterm = "0.28"
