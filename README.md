@@ -31,8 +31,4 @@ Dump whatever RTT has already logged, without sending anything:
 
 ```shell
 rttio drain --chip MCXN947 --scan-address 0x30000410
-rttio drain --chip MCXN947 --scan-address 0x30000410 --follow --timeout 30
 ```
-
-`--follow` keeps streaming until interrupted (Ctrl-C) or `--timeout` elapses;
-both are a clean exit, not an error.
