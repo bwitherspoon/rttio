@@ -15,6 +15,10 @@ use probe_rs::{
 use std::{
     io::{self, Write},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,6 +40,8 @@ struct Cli {
 enum Command {
     /// Send a single shell command over RTT and print its response
     Exec(ExecArgs),
+    /// Dump whatever is pending on the up channel and exit
+    Drain(DrainArgs),
 }
 
 /// `rttio exec`: attach, discard any stale backlog, send one command, and print
@@ -60,6 +66,22 @@ struct ExecArgs {
 
     /// Shell command to send (quote it if it contains spaces)
     command: String,
+}
+
+/// `rttio drain`: attach and dump whatever is already sitting on the up channel.
+/// With `--follow`, keeps streaming instead of exiting once the backlog is empty.
+#[derive(clap::Args)]
+struct DrainArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
+
+    /// Keep streaming until interrupted (Ctrl-C) or --timeout elapses
+    #[arg(long)]
+    follow: bool,
+
+    /// With --follow, stop after this many seconds (a clean exit, not an error)
+    #[arg(long)]
+    timeout: Option<u64>,
 }
 
 /// Flags shared by every mode that attaches to a target over RTT.
@@ -394,6 +416,81 @@ fn exec_cmd(args: ExecArgs) -> Result<()> {
     }
 }
 
+/// Read whatever is currently pending on the up channel and print it, then return
+/// once the channel goes empty. Used for one-shot (non-`--follow`) drain.
+fn pump_to_stdout(
+    session: &mut probe_rs::Session,
+    rtt: &mut Rtt,
+    channel_idx: usize,
+) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut buf = [0u8; 1024];
+    let mut core = session.core(0).context("Failed to access core 0")?;
+    loop {
+        let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn drain_cmd(args: DrainArgs) -> Result<()> {
+    let channel_idx = args.connect.channel;
+    let (mut session, mut rtt, _probe_name, _chip) = connect(&args.connect)?;
+    validate_up_channel(&mut rtt, channel_idx)?;
+
+    if !args.follow {
+        return pump_to_stdout(&mut session, &mut rtt, channel_idx);
+    }
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    {
+        let interrupted = interrupted.clone();
+        ctrlc::set_handler(move || interrupted.store(true, Ordering::SeqCst))
+            .context("Failed to install Ctrl-C handler")?;
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut buf = [0u8; 1024];
+    let start = Instant::now();
+    let timeout = args.timeout.map(Duration::from_secs);
+
+    loop {
+        if interrupted.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Some(timeout) = timeout
+            && start.elapsed() >= timeout
+        {
+            return Ok(());
+        }
+
+        let mut any = false;
+        {
+            let mut core = session.core(0)?;
+            loop {
+                let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                any = true;
+                out.write_all(&buf[..n])?;
+            }
+        }
+
+        if any {
+            out.flush()?;
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 fn run(connect_args: &ConnectArgs) -> Result<()> {
     let channel_idx = connect_args.channel;
     let (mut session, mut rtt, probe_name, chip) = connect(connect_args)?;
@@ -411,6 +508,7 @@ fn main() -> Result<()> {
     if let Some(command) = cli.command {
         return match command {
             Command::Exec(args) => exec_cmd(args),
+            Command::Drain(args) => drain_cmd(args),
         };
     }
 

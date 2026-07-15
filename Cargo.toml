@@ -9,3 +9,4 @@ probe-rs = { git = "https://github.com/probe-rs/probe-rs", rev = "1d83d60" }
 clap      = { version = "4", features = ["derive"] }
 anyhow    = "1"
 crossterm = "0.28"
+ctrlc     = "3"
