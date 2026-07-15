@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::{
     ExecutableCommand,
     cursor::MoveTo,
@@ -15,18 +15,51 @@ use probe_rs::{
 use std::{
     io::{self, Write},
     path::PathBuf,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Parser)]
 #[command(name = "rttio", about = "RTT terminal")]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     #[command(flatten)]
     connect: ConnectArgs,
 
     /// List available probes and exit
     #[arg(long)]
     list_probes: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Send a single shell command over RTT and print its response
+    Exec(ExecArgs),
+}
+
+/// `rttio exec`: attach, discard any stale backlog, send one command, and print
+/// whatever comes back until the channel goes idle, `--expect` matches, or we
+/// time out. Meant for scripts, so it never touches the terminal.
+#[derive(clap::Args)]
+struct ExecArgs {
+    #[command(flatten)]
+    connect: ConnectArgs,
+
+    /// Give up and exit non-zero if there's no response within this many seconds
+    #[arg(long, default_value_t = 10)]
+    timeout: u64,
+
+    /// Consider the response complete after this many ms of silence on the up channel
+    #[arg(long, default_value_t = 500)]
+    idle_ms: u64,
+
+    /// Consider the response complete as soon as this substring appears
+    #[arg(long)]
+    expect: Option<String>,
+
+    /// Shell command to send (quote it if it contains spaces)
+    command: String,
 }
 
 /// Flags shared by every mode that attaches to a target over RTT.
@@ -269,6 +302,98 @@ fn validate_up_channel(rtt: &mut Rtt, channel_idx: usize) -> Result<()> {
     Ok(())
 }
 
+fn validate_down_channel(rtt: &mut Rtt, channel_idx: usize) -> Result<()> {
+    let down_count = rtt.down_channels().len();
+    if channel_idx >= down_count {
+        bail!("RTT down channel {channel_idx} not found (target has {down_count} down channel(s))");
+    }
+    Ok(())
+}
+
+/// Read and discard whatever is already sitting in the up channel, without
+/// printing it. Used to drop stale boot-log backlog before sending a command.
+fn drain_backlog(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: usize) -> Result<()> {
+    let mut buf = [0u8; 1024];
+    let mut core = session.core(0).context("Failed to access core 0")?;
+    loop {
+        let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn exec_cmd(args: ExecArgs) -> Result<()> {
+    let channel_idx = args.connect.channel;
+    let (mut session, mut rtt, _probe_name, _chip) = connect(&args.connect)?;
+    validate_up_channel(&mut rtt, channel_idx)?;
+    validate_down_channel(&mut rtt, channel_idx)?;
+
+    // Stale boot logs or leftovers from a previous command must not pollute the response.
+    drain_backlog(&mut session, &mut rtt, channel_idx)?;
+
+    {
+        let mut core = session.core(0).context("Failed to access core 0")?;
+        let mut line = args.command.clone().into_bytes();
+        line.extend_from_slice(b"\r\n");
+        rtt.down_channels()[channel_idx]
+            .write(&mut core, &line)
+            .context("Failed to write command to RTT down channel")?;
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let mut buf = [0u8; 1024];
+    let mut collected = Vec::new();
+    let start = Instant::now();
+    let mut last_data = Instant::now();
+    let timeout = Duration::from_secs(args.timeout);
+    let idle = Duration::from_millis(args.idle_ms);
+
+    loop {
+        let mut any = false;
+        {
+            let mut core = session.core(0)?;
+            loop {
+                let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                any = true;
+                out.write_all(&buf[..n])?;
+                collected.extend_from_slice(&buf[..n]);
+            }
+        }
+        if any {
+            out.flush()?;
+            last_data = Instant::now();
+        }
+
+        if let Some(expect) = &args.expect
+            && String::from_utf8_lossy(&collected).contains(expect.as_str())
+        {
+            return Ok(());
+        }
+
+        if last_data.elapsed() >= idle {
+            return Ok(());
+        }
+
+        if start.elapsed() >= timeout {
+            bail!(
+                "rttio exec: timed out after {}s waiting for a response to {:?}",
+                args.timeout,
+                args.command
+            );
+        }
+
+        if !any {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 fn run(connect_args: &ConnectArgs) -> Result<()> {
     let channel_idx = connect_args.channel;
     let (mut session, mut rtt, probe_name, chip) = connect(connect_args)?;
@@ -282,6 +407,12 @@ fn run(connect_args: &ConnectArgs) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(command) = cli.command {
+        return match command {
+            Command::Exec(args) => exec_cmd(args),
+        };
+    }
 
     if cli.list_probes {
         return list_probes();
