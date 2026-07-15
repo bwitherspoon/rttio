@@ -13,7 +13,7 @@ use probe_rs::{
     rtt::{Rtt, ScanRegion},
 };
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     sync::{
         Arc,
@@ -492,6 +492,12 @@ fn drain_cmd(args: DrainArgs) -> Result<()> {
 }
 
 fn run(connect_args: &ConnectArgs) -> Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!(
+            "Interactive mode requires a TTY on stdin and stdout; use `rttio exec` or `rttio drain` for scripts"
+        );
+    }
+
     let channel_idx = connect_args.channel;
     let (mut session, mut rtt, probe_name, chip) = connect(connect_args)?;
     validate_up_channel(&mut rtt, channel_idx)?;
