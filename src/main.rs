@@ -346,9 +346,25 @@ fn exec_cmd(args: ExecArgs) -> Result<()> {
         let mut core = session.core(0).context("Failed to access core 0")?;
         let mut line = args.command.clone().into_bytes();
         line.extend_from_slice(b"\r\n");
-        rtt.down_channels()[channel_idx]
-            .write(&mut core, &line)
-            .context("Failed to write command to RTT down channel")?;
+        // The down buffer is small (16 bytes on a default Zephyr target) and
+        // write() returns after a partial write, so push until it all fits.
+        let mut written = 0;
+        let start = Instant::now();
+        while written < line.len() {
+            let n = rtt.down_channels()[channel_idx]
+                .write(&mut core, &line[written..])
+                .context("Failed to write command to RTT down channel")?;
+            written += n;
+            if written < line.len() {
+                if start.elapsed() >= Duration::from_secs(args.timeout) {
+                    bail!(
+                        "Timed out writing command to RTT down channel ({written} of {} bytes)",
+                        line.len()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 
     let stdout = io::stdout();
