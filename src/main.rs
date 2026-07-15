@@ -21,8 +21,19 @@ use std::{
 #[derive(Parser)]
 #[command(name = "rttio", about = "RTT terminal")]
 struct Cli {
+    #[command(flatten)]
+    connect: ConnectArgs,
+
+    /// List available probes and exit
+    #[arg(long)]
+    list_probes: bool,
+}
+
+/// Flags shared by every mode that attaches to a target over RTT.
+#[derive(clap::Args)]
+struct ConnectArgs {
     /// Target chip name (e.g. MCXN947)
-    #[arg(long, required_unless_present = "list_probes")]
+    #[arg(long)]
     chip: Option<String>,
 
     /// Custom chip description YAML (overrides built-in target)
@@ -44,10 +55,6 @@ struct Cli {
     /// Manual RTT control block address (hex, e.g. 0x20000000)
     #[arg(long, value_parser = parse_hex)]
     scan_address: Option<u64>,
-
-    /// List available probes and exit
-    #[arg(long)]
-    list_probes: bool,
 }
 
 fn parse_hex(s: &str) -> std::result::Result<u64, String> {
@@ -183,39 +190,40 @@ fn key_to_bytes(event: &KeyEvent) -> Vec<u8> {
     }
 }
 
-fn run(
-    chip: &str,
-    probe_idx: usize,
-    channel_idx: usize,
-    speed_khz: Option<u32>,
-    scan_address: Option<u64>,
-    chip_description_path: Option<&std::path::Path>,
-) -> Result<()> {
+/// Open the probe, attach to `chip`, and attach RTT — the sequence every mode needs
+/// before it can read or write channel data. Returns the live session/RTT handle
+/// along with the chip name and a human-readable probe description for logging.
+fn connect(args: &ConnectArgs) -> Result<(probe_rs::Session, Rtt, String, String)> {
+    let chip = args
+        .chip
+        .as_deref()
+        .context("--chip is required (use --list-probes to see available probes)")?;
+
     let lister = Lister::new();
     let probes = lister.list_all();
 
     if probes.is_empty() {
         bail!("No debug probes found");
     }
-    if probe_idx >= probes.len() {
+    if args.probe >= probes.len() {
         bail!(
             "Probe index {} out of range ({} probe(s) found)",
-            probe_idx,
+            args.probe,
             probes.len()
         );
     }
 
-    let probe_info = &probes[probe_idx];
+    let probe_info = &probes[args.probe];
     let probe_name = probe_info.to_string();
 
     let mut probe = probe_info.open().context("Failed to open probe")?;
 
-    if let Some(khz) = speed_khz {
+    if let Some(khz) = args.speed {
         probe.set_speed(khz).context("Failed to set probe speed")?;
     }
 
     let mut registry = Registry::from_builtin_families();
-    if let Some(path) = chip_description_path {
+    if let Some(path) = &args.chip_description_path {
         let yaml = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read chip description: {}", path.display()))?;
         registry
@@ -234,12 +242,12 @@ fn run(
             .context("Failed to halt core")?;
     }
 
-    let region = match scan_address {
+    let region = match args.scan_address {
         Some(addr) => ScanRegion::Exact(addr),
         None => ScanRegion::Ram,
     };
 
-    let mut rtt = {
+    let rtt = {
         let mut core = session.core(0).context("Failed to access core 0")?;
         Rtt::attach_region(&mut core, &region).context("Failed to attach to RTT")?
     };
@@ -250,12 +258,21 @@ fn run(
         core.run().context("Failed to resume core")?;
     }
 
-    {
-        let up_count = rtt.up_channels().len();
-        if channel_idx >= up_count {
-            bail!("RTT up channel {channel_idx} not found (target has {up_count} up channel(s))");
-        }
+    Ok((session, rtt, probe_name, chip.to_string()))
+}
+
+fn validate_up_channel(rtt: &mut Rtt, channel_idx: usize) -> Result<()> {
+    let up_count = rtt.up_channels().len();
+    if channel_idx >= up_count {
+        bail!("RTT up channel {channel_idx} not found (target has {up_count} up channel(s))");
     }
+    Ok(())
+}
+
+fn run(connect_args: &ConnectArgs) -> Result<()> {
+    let channel_idx = connect_args.channel;
+    let (mut session, mut rtt, probe_name, chip) = connect(connect_args)?;
+    validate_up_channel(&mut rtt, channel_idx)?;
 
     println!("[rttio] Connected — chip: {chip}, probe: {probe_name}, channel: {channel_idx}");
 
@@ -270,13 +287,5 @@ fn main() -> Result<()> {
         return list_probes();
     }
 
-    let chip = cli.chip.as_deref().unwrap();
-    run(
-        chip,
-        cli.probe,
-        cli.channel,
-        cli.speed,
-        cli.scan_address,
-        cli.chip_description_path.as_deref(),
-    )
+    run(&cli.connect)
 }
