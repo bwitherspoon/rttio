@@ -30,6 +30,10 @@ struct Cli {
     /// List available probes and exit
     #[arg(long)]
     list_probes: bool,
+
+    /// Wait and reattach when the target connection is lost
+    #[arg(long)]
+    reattach: bool,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +116,21 @@ enum KeyState {
     Prefix,
 }
 
+enum PollExit {
+    UserQuit,
+    TargetLost(anyhow::Error),
+}
+
+/// A live debug session with RTT attached, plus the probe identity needed to
+/// find the same probe again after a power cycle re-enumerates USB.
+struct Connection {
+    session: probe_rs::Session,
+    rtt: Rtt,
+    probe_name: String,
+    probe_serial: Option<String>,
+    chip: String,
+}
+
 struct RawMode;
 
 impl RawMode {
@@ -140,7 +159,11 @@ fn list_probes() -> Result<()> {
     Ok(())
 }
 
-fn poll_loop(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: usize) -> Result<()> {
+fn poll_loop(
+    session: &mut probe_rs::Session,
+    rtt: &mut Rtt,
+    channel_idx: usize,
+) -> Result<PollExit> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut buf = [0u8; 1024];
@@ -149,9 +172,15 @@ fn poll_loop(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: usize)
     loop {
         // Drain RTT up channel to stdout
         {
-            let mut core = session.core(0)?;
+            let mut core = match session.core(0) {
+                Ok(core) => core,
+                Err(e) => return Ok(PollExit::TargetLost(e.into())),
+            };
             loop {
-                let n = rtt.up_channels()[channel_idx].read(&mut core, &mut buf)?;
+                let n = match rtt.up_channels()[channel_idx].read(&mut core, &mut buf) {
+                    Ok(n) => n,
+                    Err(e) => return Ok(PollExit::TargetLost(e.into())),
+                };
                 if n == 0 {
                     break;
                 }
@@ -170,14 +199,21 @@ fn poll_loop(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: usize)
                         } else {
                             let bytes = key_to_bytes(&key_event);
                             if !bytes.is_empty() && channel_idx < rtt.down_channels().len() {
-                                let mut core = session.core(0)?;
-                                rtt.down_channels()[channel_idx].write(&mut core, &bytes)?;
+                                let mut core = match session.core(0) {
+                                    Ok(core) => core,
+                                    Err(e) => return Ok(PollExit::TargetLost(e.into())),
+                                };
+                                if let Err(e) =
+                                    rtt.down_channels()[channel_idx].write(&mut core, &bytes)
+                                {
+                                    return Ok(PollExit::TargetLost(e.into()));
+                                }
                             }
                         }
                     }
                     KeyState::Prefix => {
                         match key_event.code {
-                            KeyCode::Char('q') => break,
+                            KeyCode::Char('q') => return Ok(PollExit::UserQuit),
                             KeyCode::Char('l') => {
                                 out.execute(Clear(ClearType::All))?;
                                 out.execute(MoveTo(0, 0))?;
@@ -190,8 +226,6 @@ fn poll_loop(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: usize)
             }
         }
     }
-
-    Ok(())
 }
 
 fn key_to_bytes(event: &KeyEvent) -> Vec<u8> {
@@ -233,9 +267,10 @@ fn key_to_bytes(event: &KeyEvent) -> Vec<u8> {
 }
 
 /// Open the probe, attach to `chip`, and attach RTT — the sequence every mode needs
-/// before it can read or write channel data. Returns the live session/RTT handle
-/// along with the chip name and a human-readable probe description for logging.
-fn connect(args: &ConnectArgs) -> Result<(probe_rs::Session, Rtt, String, String)> {
+/// before it can read or write channel data. When `serial` is given the probe is
+/// selected by serial number instead of index, so a reattach after USB
+/// re-enumeration cannot land on a different probe.
+fn connect(args: &ConnectArgs, serial: Option<&str>) -> Result<Connection> {
     let chip = args
         .chip
         .as_deref()
@@ -247,16 +282,25 @@ fn connect(args: &ConnectArgs) -> Result<(probe_rs::Session, Rtt, String, String
     if probes.is_empty() {
         bail!("No debug probes found");
     }
-    if args.probe >= probes.len() {
-        bail!(
-            "Probe index {} out of range ({} probe(s) found)",
-            args.probe,
-            probes.len()
-        );
-    }
 
-    let probe_info = &probes[args.probe];
+    let probe_info = match serial {
+        Some(sn) => probes
+            .iter()
+            .find(|info| info.serial_number.as_deref() == Some(sn))
+            .with_context(|| format!("No probe with serial {sn} found"))?,
+        None => {
+            if args.probe >= probes.len() {
+                bail!(
+                    "Probe index {} out of range ({} probe(s) found)",
+                    args.probe,
+                    probes.len()
+                );
+            }
+            &probes[args.probe]
+        }
+    };
     let probe_name = probe_info.to_string();
+    let probe_serial = probe_info.serial_number.clone();
 
     let mut probe = probe_info.open().context("Failed to open probe")?;
 
@@ -277,30 +321,73 @@ fn connect(args: &ConnectArgs) -> Result<(probe_rs::Session, Rtt, String, String
         .attach_with_registry(chip, Permissions::default(), &registry)
         .with_context(|| format!("Failed to attach to {chip}"))?;
 
-    // Halt core briefly to ensure RTT control block is initialised
-    {
-        let mut core = session.core(0).context("Failed to access core 0")?;
-        core.halt(Duration::from_millis(100))
-            .context("Failed to halt core")?;
-    }
-
     let region = match args.scan_address {
         Some(addr) => ScanRegion::Exact(addr),
         None => ScanRegion::Ram,
     };
 
+    // Scan on the running core. RTT reads are non-intrusive, and the SEGGER
+    // control block ID is written last, so a match means the buffer
+    // descriptors are already valid. No halt needed.
     let rtt = {
         let mut core = session.core(0).context("Failed to access core 0")?;
         Rtt::attach_region(&mut core, &region).context("Failed to attach to RTT")?
     };
 
-    // Resume execution now that we have RTT
-    {
-        let mut core = session.core(0).context("Failed to access core 0")?;
-        core.run().context("Failed to resume core")?;
-    }
+    Ok(Connection {
+        session,
+        rtt,
+        probe_name,
+        probe_serial,
+        chip: chip.to_string(),
+    })
+}
 
-    Ok((session, rtt, probe_name, chip.to_string()))
+/// Retry `connect()` with capped backoff until the target comes back or the
+/// user quits with Ctrl-T q. Returns `None` on quit. Only runs after a
+/// successful attach, so a bad `--chip` still fails fast at startup. An attach
+/// that succeeds before the firmware has registered the requested channel is
+/// dropped and retried.
+fn reconnect(
+    args: &ConnectArgs,
+    serial: Option<&str>,
+    channel_idx: usize,
+) -> Result<Option<Connection>> {
+    let mut backoff = Duration::from_millis(250);
+    let max_backoff = Duration::from_secs(2);
+    let mut state = KeyState::Normal;
+
+    loop {
+        if let Ok(mut conn) = connect(args, serial)
+            && validate_up_channel(&mut conn.rtt, channel_idx).is_ok()
+        {
+            return Ok(Some(conn));
+        }
+
+        // Back off, but stay responsive to the quit chord while waiting.
+        let deadline = Instant::now() + backoff;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if event::poll(deadline - now)?
+                && let Event::Key(key_event) = event::read()?
+            {
+                let ctrl = key_event.modifiers.contains(KeyModifiers::CONTROL);
+                state = match state {
+                    KeyState::Normal if ctrl && key_event.code == KeyCode::Char('t') => {
+                        KeyState::Prefix
+                    }
+                    KeyState::Prefix if key_event.code == KeyCode::Char('q') => {
+                        return Ok(None);
+                    }
+                    _ => KeyState::Normal,
+                };
+            }
+        }
+        backoff = (backoff * 2).min(max_backoff);
+    }
 }
 
 fn validate_up_channel(rtt: &mut Rtt, channel_idx: usize) -> Result<()> {
@@ -335,7 +422,11 @@ fn drain_backlog(session: &mut probe_rs::Session, rtt: &mut Rtt, channel_idx: us
 
 fn exec_cmd(args: ExecArgs) -> Result<()> {
     let channel_idx = args.connect.channel;
-    let (mut session, mut rtt, _probe_name, _chip) = connect(&args.connect)?;
+    let Connection {
+        mut session,
+        mut rtt,
+        ..
+    } = connect(&args.connect, None)?;
     validate_up_channel(&mut rtt, channel_idx)?;
     validate_down_channel(&mut rtt, channel_idx)?;
 
@@ -443,13 +534,17 @@ fn pump_to_stdout(
 
 fn drain_cmd(args: DrainArgs) -> Result<()> {
     let channel_idx = args.connect.channel;
-    let (mut session, mut rtt, _probe_name, _chip) = connect(&args.connect)?;
+    let Connection {
+        mut session,
+        mut rtt,
+        ..
+    } = connect(&args.connect, None)?;
     validate_up_channel(&mut rtt, channel_idx)?;
 
     pump_to_stdout(&mut session, &mut rtt, channel_idx)
 }
 
-fn run(connect_args: &ConnectArgs) -> Result<()> {
+fn run(connect_args: &ConnectArgs, reattach: bool) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
             "Interactive mode requires a TTY on stdin and stdout; use `rttio exec` or `rttio drain` for scripts"
@@ -457,13 +552,37 @@ fn run(connect_args: &ConnectArgs) -> Result<()> {
     }
 
     let channel_idx = connect_args.channel;
-    let (mut session, mut rtt, probe_name, chip) = connect(connect_args)?;
-    validate_up_channel(&mut rtt, channel_idx)?;
+    let mut conn = connect(connect_args, None)?;
+    validate_up_channel(&mut conn.rtt, channel_idx)?;
 
-    println!("[rttio] Connected — chip: {chip}, probe: {probe_name}, channel: {channel_idx}");
+    println!(
+        "[rttio] Connected — chip: {}, probe: {}, channel: {}",
+        conn.chip, conn.probe_name, channel_idx
+    );
 
     let _raw = RawMode::enter()?;
-    poll_loop(&mut session, &mut rtt, channel_idx)
+    loop {
+        match poll_loop(&mut conn.session, &mut conn.rtt, channel_idx)? {
+            PollExit::UserQuit => return Ok(()),
+            PollExit::TargetLost(err) => {
+                if !reattach {
+                    return Err(err);
+                }
+                print!("\r\n[rttio] Target lost: {err}\r\n");
+                io::stdout().flush()?;
+                let serial = conn.probe_serial.clone();
+                // Release the old USB handle before reopening the probe. A
+                // re-enumerated probe will not open while a stale handle lives.
+                drop(conn);
+                conn = match reconnect(connect_args, serial.as_deref(), channel_idx)? {
+                    Some(conn) => conn,
+                    None => return Ok(()),
+                };
+                print!("[rttio] Reattached\r\n");
+                io::stdout().flush()?;
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -480,5 +599,5 @@ fn main() -> Result<()> {
         return list_probes();
     }
 
-    run(&cli.connect)
+    run(&cli.connect, cli.reattach)
 }

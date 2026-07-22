@@ -14,6 +14,11 @@ Interactive terminal (requires a TTY on stdin/stdout):
 rttio --chip MCXN947 --scan-address 0x30000410
 ```
 
+With `--reattach`, interactive mode waits and reattaches to the same probe
+if the target or probe drops out, for example across a board power cycle.
+Quit during the wait with Ctrl-T q. Without the flag rttio exits on
+connection loss. The `exec` and `drain` subcommands never wait or reattach.
+
 Run one command over RTT non-interactively and print its response — for
 scripts and agents:
 
