@@ -159,6 +159,32 @@ fn list_probes() -> Result<()> {
     Ok(())
 }
 
+/// Raw mode drops a line without returning the carriage, and a target logging
+/// through printk sends a bare newline. Translate those and leave an existing
+/// pair alone. `prev` holds the last byte so a pair split across two reads
+/// survives.
+fn write_translated(out: &mut impl Write, buf: &[u8], prev: &mut u8) -> io::Result<()> {
+    let mut start = 0;
+
+    for (i, &byte) in buf.iter().enumerate() {
+        let preceding = if i == 0 { *prev } else { buf[i - 1] };
+
+        if byte == b'\n' && preceding != b'\r' {
+            out.write_all(&buf[start..i])?;
+            out.write_all(b"\r\n")?;
+            start = i + 1;
+        }
+    }
+
+    out.write_all(&buf[start..])?;
+
+    if let Some(&last) = buf.last() {
+        *prev = last;
+    }
+
+    Ok(())
+}
+
 fn poll_loop(
     session: &mut probe_rs::Session,
     rtt: &mut Rtt,
@@ -168,6 +194,7 @@ fn poll_loop(
     let mut out = stdout.lock();
     let mut buf = [0u8; 1024];
     let mut state = KeyState::Normal;
+    let mut prev = 0u8;
 
     loop {
         // Drain RTT up channel to stdout
@@ -184,7 +211,7 @@ fn poll_loop(
                 if n == 0 {
                     break;
                 }
-                out.write_all(&buf[..n])?;
+                write_translated(&mut out, &buf[..n], &mut prev)?;
             }
             out.flush()?;
         }
